@@ -488,17 +488,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 seq_lens, seq_lens_cpu, last_loc
             )
 
+        # Each paged decode may merge staged frees and consume pages. Check
+        # both pools before letting either one change its free lists.
+        num_new_pages = get_num_new_pages(seq_lens_cpu, self.page_size, decode=True)
+        if not self.new_pages_available(num_new_pages, num_new_pages):
+            return None
+
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
 
         alloc_full_indices = self.full_attn_allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, last_loc
+            seq_lens, seq_lens_cpu, last_loc, num_new_pages=num_new_pages
         )
         alloc_swa_indices = self.swa_attn_allocator.alloc_decode(
-            seq_lens, seq_lens_cpu, swa_last_loc
+            seq_lens, seq_lens_cpu, swa_last_loc, num_new_pages=num_new_pages
         )
-
-        if alloc_full_indices is None or alloc_swa_indices is None:
-            return None
+        assert alloc_full_indices is not None
+        assert alloc_swa_indices is not None
 
         if _is_npu:
             indices_2d = alloc_full_indices.to(torch.int64).unsqueeze(-1)

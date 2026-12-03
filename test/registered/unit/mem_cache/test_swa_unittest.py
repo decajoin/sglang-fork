@@ -18,6 +18,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
 )
+from sglang.srt.mem_cache.capacity import check_decode_capacity
 from sglang.srt.mem_cache.common import (
     free_kv_row_segments,
 )
@@ -38,6 +39,7 @@ def _build_swa_allocator(
     kv_size: int = 64,
     kv_size_swa: int = 32,
     swa_req_ring_size: int | None = None,
+    need_sort: bool = False,
 ):
     head_num = 8
     head_dim = 128
@@ -76,7 +78,7 @@ def _build_swa_allocator(
         dtype=dtype,
         device=device,
         kvcache=kv_pool,
-        need_sort=False,
+        need_sort=need_sort,
         req_to_token_pool=req_to_token_pool,
     )
     return allocator, req_to_token_pool
@@ -130,6 +132,115 @@ def _swa_alloc(allocator, need_size):
     assert full_indices is not None and swa_indices is not None
     allocator.full_to_swa_index_mapping[full_indices] = swa_indices
     return full_indices
+
+
+class TestSWAUnfusedDecode(CustomTestCase):
+    PS = 4
+
+    def _allocator(self, num_pages, *, need_sort=False):
+        size = num_pages * self.PS
+        allocator, _ = _build_swa_allocator(
+            page_size=self.PS, kv_size=size, kv_size_swa=size, need_sort=need_sort
+        )
+        return allocator
+
+    def _decode(self, allocator, lengths, last_loc=None):
+        seq_lens_cpu = torch.tensor(lengths, dtype=torch.int64)
+        seq_lens = seq_lens_cpu.to(allocator.device)
+        if last_loc is None:
+            last_loc = torch.full_like(seq_lens, -1)
+        return allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+
+    def _pool_state(self, pool):
+        return (
+            pool.available_size(),
+            pool.free_pages.tolist(),
+            pool.num_staged_pages,
+            [pages.tolist() for pages in pool.staged_pages],
+        )
+
+    def _assert_atomic_failure(self, allocator, lengths, last_loc=None):
+        pools = (allocator.full_attn_allocator, allocator.swa_attn_allocator)
+        before = [self._pool_state(pool) for pool in pools]
+        mapping = allocator.full_to_swa_index_mapping.clone()
+        self.assertIsNone(self._decode(allocator, lengths, last_loc))
+        self.assertEqual([self._pool_state(pool) for pool in pools], before)
+        self.assertTrue(torch.equal(allocator.full_to_swa_index_mapping, mapping))
+
+    def test_capacity_drop_after_scheduler_check(self):
+        """One row crosses a page boundary. Exhausting either pool after the
+        scheduler check used to consume the other pool's last free page."""
+        for short_pool in ("full_attn_allocator", "swa_attn_allocator"):
+            with self.subTest(short_pool=short_pool):
+                allocator = self._allocator(2)
+                first = self._decode(allocator, [1])
+                last_loc = torch.cat((first, torch.full_like(first, -1)))
+                self.assertTrue(
+                    check_decode_capacity(None, allocator, num_tokens=self.PS)
+                )
+                getattr(allocator, short_pool).alloc(self.PS)
+                self.assertFalse(
+                    check_decode_capacity(None, allocator, num_tokens=self.PS)
+                )
+                self._assert_atomic_failure(allocator, [2, 1], last_loc)
+
+    def test_within_page_when_both_pools_are_empty(self):
+        allocator = self._allocator(1)
+        first = self._decode(allocator, [1])
+        swa_first = allocator.translate_loc_from_full_to_swa(first)
+        self.assertEqual(allocator.full_available_size(), 0)
+        self.assertEqual(allocator.swa_available_size(), 0)
+        self.assertTrue(check_decode_capacity(None, allocator, num_tokens=0))
+        second = self._decode(allocator, [2], first)
+        self.assertTrue(torch.equal(second, first + 1))
+        self.assertTrue(
+            torch.equal(allocator.translate_loc_from_full_to_swa(second), swa_first + 1)
+        )
+
+    def test_staged_and_free_pages_satisfy_exact_demand(self):
+        allocator = self._allocator(3, need_sort=True)
+        full, swa = allocator.full_attn_allocator, allocator.swa_attn_allocator
+        full_indices = full.alloc(3 * self.PS)
+        full.free(full_indices[-self.PS :])
+        full.free(full_indices[: self.PS])  # Only staged pages 3 and 1.
+        swa_indices = swa.alloc(2 * self.PS)
+        swa.free(swa_indices[self.PS :])  # Staged page 2 and fresh page 3.
+        self.assertTrue(check_decode_capacity(None, allocator, num_tokens=2 * self.PS))
+        decoded = self._decode(allocator, [1, 1])
+        self.assertEqual(decoded.tolist(), [self.PS, 3 * self.PS])
+        self.assertEqual(
+            allocator.translate_loc_from_full_to_swa(decoded).tolist(),
+            [2 * self.PS, 3 * self.PS],
+        )
+        self.assertEqual(self._pool_state(full), (0, [], 0, []))
+        self.assertEqual(self._pool_state(swa), (0, [], 0, []))
+
+    def test_insufficient_staged_and_free_pages_preserve_both_queues(self):
+        allocator = self._allocator(3, need_sort=True)
+        full, swa = allocator.full_attn_allocator, allocator.swa_attn_allocator
+        full_indices = full.alloc(2 * self.PS)
+        full.free(full_indices[self.PS :])
+        full.free(full_indices[: self.PS])
+        swa_indices = swa.alloc(2 * self.PS)
+        swa.free(swa_indices[self.PS :])
+        self._assert_atomic_failure(allocator, [1, 1, 1])
+
+    def test_ring_needs_only_full_pages(self):
+        allocator, req_pool = _build_swa_allocator(
+            page_size=self.PS,
+            kv_size=self.PS,
+            kv_size_swa=self.PS,
+            swa_req_ring_size=self.PS,
+            req_size=1,
+        )
+        self.assertIsNotNone(req_pool.alloc_rows(1))
+        swa = allocator.swa_attn_allocator
+        swa.alloc(self.PS)
+        mapping = allocator.full_to_swa_index_mapping.clone()
+        self.assertEqual(self._decode(allocator, [1]).tolist(), [self.PS])
+        self.assertEqual(allocator.full_available_size(), 0)
+        self.assertEqual(self._pool_state(swa), (0, [], 0, []))
+        self.assertTrue(torch.equal(allocator.full_to_swa_index_mapping, mapping))
 
 
 class TestSWA(unittest.TestCase):
