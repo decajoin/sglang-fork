@@ -17,10 +17,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    fold_pool_hit_pages,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.storage.hf3fs.hf3fs_client import Hf3fsClient
@@ -685,47 +685,26 @@ class HiCacheHF3FS(HiCacheStorage):
     ) -> PoolTransferResult:
         kv_pages = self.batch_exists(keys, extra_info)
 
-        hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
-
-        for transfer in pool_transfers or []:
-            if final_pages == 0:
+        pool_pages = []
+        for transfer in pool_transfers or ():
+            if not kv_pages:
                 break
 
             pool_name = transfer.name
             ctx = self._pool_storage_ctx.get(pool_name)
             if ctx is None:
-                final_pages = 0
-                break
+                pool_pages.append((transfer, []))
+                continue
 
             component_keys = [
                 self._pool_component_key(key, pool_name) for key in keys[:kv_pages]
             ]
-            exists_results = self.metadata_client.exists(
+            page_exists = self.metadata_client.exists(
                 self.rank, component_keys, namespace=ctx.namespace
             )
+            pool_pages.append((transfer, page_exists))
 
-            boundary = 0
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = exists_results.index(False)
-                except ValueError:
-                    boundary = kv_pages
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        exists_results[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-
-            if boundary:
-                hit_count[pool_name] = boundary
-            final_pages = min(final_pages, boundary)
-
-        return PoolTransferResult(final_pages, hit_count)
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _pool_batch_get(self, transfer: PoolTransfer) -> List[bool]:
         pool_name = transfer.name

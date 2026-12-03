@@ -458,7 +458,7 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
 
         self.assertEqual(result.kv_hit_pages, 0)
 
-    def test_batch_exists_v2_narrows_queries_across_side_pools(self):
+    def test_batch_exists_v2_reports_independent_side_pool_boundaries(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 
         store = self._make_v2_store()
@@ -466,7 +466,7 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
         page_keys = [f"page{i}" for i in range(4)]
         store.client.batch_exists.side_effect = [
             [True, True, False, True],
-            [True, False],
+            [True, True, True, False],
         ]
         transfers = [
             PoolTransfer(
@@ -491,16 +491,17 @@ class TestUMBPStoreDefensiveSemantics(unittest.TestCase):
             queried_keys,
             [
                 [f"{key}__{PoolName.DEEPSEEK_V4_C4}" for key in page_keys],
-                [f"{key}__{PoolName.DEEPSEEK_V4_C128}" for key in page_keys[:2]],
+                [f"{key}__{PoolName.DEEPSEEK_V4_C128}" for key in page_keys],
             ],
         )
-        self.assertEqual(result.kv_hit_pages, 1)
+        self.assertEqual(result.restorable_prefix_pages, [1, 2])
+        self.assertEqual(result.kv_hit_pages, 2)
         self.assertEqual(
             result.extra_pool_hit_pages,
             {
                 PoolName.KV: 4,
                 PoolName.DEEPSEEK_V4_C4: 2,
-                PoolName.DEEPSEEK_V4_C128: 1,
+                PoolName.DEEPSEEK_V4_C128: 3,
             },
         )
 

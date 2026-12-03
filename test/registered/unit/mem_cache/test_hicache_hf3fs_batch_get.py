@@ -24,9 +24,16 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 import os
 import shutil
 import tempfile
+from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+)
 from sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server import (
     Hf3fsLocalMetadataClient,
 )
@@ -99,6 +106,43 @@ class HiCacheHF3FSBatchGetAlignmentTest(CustomTestCase):
                     ),
                     f"miss key {i} was written into",
                 )
+
+    def test_sparse_exists_keeps_later_pool_verdict_after_a_miss(self):
+        store = self._make_storage(entries=2)
+        store.register_mem_pool_host(SimpleNamespace(layout="layer_first"))
+        keys = [f"page{i}" for i in range(5)]
+        data = torch.ones(self.PAGE_BYTES, dtype=torch.uint8)
+        self.assertTrue(all(store._batch_set(keys, [data] * len(keys))))
+        transfers = []
+        for name, indices, window in (
+            (PoolName.MAMBA, [0, 4], 1),
+            (PoolName.SWA, [0, 2, 3], 2),
+        ):
+            pool = SimpleNamespace(
+                page_size=1,
+                get_ksize_per_token=lambda: self.PAGE_BYTES,
+                get_data_page=lambda index, flat: data,
+            )
+            store.register_mem_host_pool_v2(pool, name)
+            write = PoolTransfer(
+                name,
+                keys=[keys[i] for i in indices],
+                host_indices=torch.tensor(indices),
+            )
+            self.assertEqual(store.batch_set_v2([write]), {name: [True] * len(indices)})
+            transfers.append(
+                PoolTransfer(
+                    name, keys=keys[:window], hit_policy=PoolHitPolicy.TRAILING_PAGES
+                )
+            )
+        verdicts = {"kv": 5, "mamba": 5, "swa": 4}
+        self.assertEqual(
+            store.batch_exists_v2(keys, transfers), PoolTransferResult(1, verdicts, [1])
+        )
+        self.assertEqual(
+            store.batch_exists_v2(keys, [PoolTransfer("unregistered"), *transfers]),
+            PoolTransferResult(0, verdicts, []),
+        )
 
     def test_partial_hit_scattered(self):
         # Misses before/after/between hits; ragged last batch (5 hits, entries=2).

@@ -682,6 +682,12 @@ class TestDcpStorage(unittest.TestCase):
                     )
 
     def test_sparse_checkpoint_intersection_and_cancelled_rank(self):
+        self._check_sparse_checkpoint_intersection(([4, 8], [4, 6]), 4)
+
+    def test_disjoint_checkpoints_miss_on_both_ranks(self):
+        self._check_sparse_checkpoint_intersection(([4, 8], [2, 6]), 0)
+
+    def _check_sparse_checkpoint_intersection(self, checkpoints_by_rank, agreed_pages):
         tokens = list(range(1024))
         keys = get_storage_hash_str(tokens, None, page_size=128)
         transfer = PoolTransfer(
@@ -690,7 +696,7 @@ class TestDcpStorage(unittest.TestCase):
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
         controllers, operations = [], []
-        for rank, checkpoints in enumerate(([4, 8], [4, 6])):
+        for rank, checkpoints in enumerate(checkpoints_by_rank):
             backend = self._hybrid_backend(rank)
             for key in keys:
                 self.assertTrue(backend.set(key, _t(2)))
@@ -733,7 +739,7 @@ class TestDcpStorage(unittest.TestCase):
                 cc._sync_prefetch_hit_query(
                     local, local.pool_storage_result.kv_hit_pages * 128
                 ),
-                512,
+                agreed_pages * cc.page_size,
             )
             local.mark_terminate()
             self.assertEqual(cc._sync_prefetch_hit_query(local, 0), 0)

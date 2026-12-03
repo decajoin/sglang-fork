@@ -18,10 +18,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    fold_pool_hit_pages,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 
@@ -1419,14 +1419,12 @@ class UMBPStore(HiCacheStorage):
             if self._kv_anchor_is_logical
             else self.batch_exists(keys, extra_info)
         )
-        hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
-
-        for transfer in pool_transfers or []:
-            if final_pages == 0:
+        pool_pages = []
+        for transfer in pool_transfers or ():
+            if not kv_pages:
                 break
             component_keys, multiplier = self._get_hybrid_page_component_keys(
-                keys[:final_pages], transfer
+                keys[:kv_pages], transfer
             )
             exists = list(self.client.batch_exists(component_keys))
             if len(exists) != len(component_keys):
@@ -1437,31 +1435,15 @@ class UMBPStore(HiCacheStorage):
                     len(component_keys),
                     len(exists),
                 )
-                final_pages = 0
-                break
+                pool_pages.append((transfer, []))
+                continue
             page_exists = [
                 all(exists[i * multiplier : (i + 1) * multiplier])
-                for i in range(final_pages)
+                for i in range(kv_pages)
             ]
-            boundary = 0
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = (
-                    page_exists.index(False) if False in page_exists else final_pages
-                )
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(final_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-            if boundary:
-                hit_count[transfer.name] = boundary
-            final_pages = min(final_pages, boundary)
+            pool_pages.append((transfer, page_exists))
 
-        return PoolTransferResult(final_pages, hit_count)
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool) -> dict:
         """Unified per-pool zero-copy I/O. Returns {pool_name: per-page bools}."""

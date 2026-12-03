@@ -200,8 +200,7 @@ class PoolHitPolicy(str, Enum):
     TRAILING_PAGES : only the last N pages must exist (e.g. Mamba/SWA states).
     BLOCK_GROUPS   : whole key groups at block boundaries from the span start
                      (a second form of the FULL pages, e.g. compressed blocks).
-                     The pool reports the pages its leading complete groups
-                     cover as its own verdict; it never gates the KV hit.
+                     Only endpoints of leading complete blocks are restorable.
     """
 
     ALL_PAGES = "all_pages"
@@ -309,6 +308,52 @@ class PoolTransferResult:
         start, so count the leading run of successes
         """
         self.extra_pool_hit_pages.update(results)
+
+
+def fold_pool_hit_pages(
+    kv_pages: int, pool_pages: Iterable[tuple[PoolTransfer, Sequence[bool]]]
+) -> PoolTransferResult:
+    """Intersect restore boundaries, retaining each pool's own positive verdict.
+
+    Each side pool supplies one presence flag per page of the contiguous KV
+    prefix. An unavailable pool supplies an empty sequence.
+    """
+    if not kv_pages:
+        return PoolTransferResult(0, {}, [])
+
+    hits: dict[str, int] = {PoolName.KV: kv_pages}
+    restorable = set(range(1, kv_pages + 1))
+    for transfer, present in pool_pages:
+        valid: range | list[int]
+        if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+            leading = next(
+                (i for i, hit in enumerate(present) if not hit), len(present)
+            )
+            valid = range(1, leading + 1)
+        elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+            window = max(1, len(transfer.keys or ()))
+            valid = []
+            run = 0
+            for end, hit in enumerate(present, 1):
+                run = run + 1 if hit else 0
+                if run >= min(end, window):
+                    valid.append(end)
+        elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
+            block = max(1, int(transfer.block_pages))
+            valid = []
+            for end in range(block, len(present) + 1, block):
+                if not present[end - 1]:
+                    break
+                valid.append(end)
+        else:
+            raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+
+        if valid:
+            hits[transfer.name] = valid[-1]
+        restorable.intersection_update(valid)
+
+    joint = sorted(restorable)
+    return PoolTransferResult(joint[-1] if joint else 0, hits, joint)
 
 
 def l3_page_span(host_pool: Any) -> int:
@@ -508,30 +553,11 @@ class HiCacheStorage(ABC):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
-        """Check which cache pages exist in storage, respecting per-pool hit policies.
+        """Return the sorted KV prefix lengths restorable by every required pool.
 
-        Longest-prefix semantics
-        Extra-pool hit policies (``PoolTransfer.hit_policy``)
-        ------------------------------------------------------
-        Each ``PoolTransfer`` in ``pool_transfers`` describes a secondary
-        cache pool (e.g. Mamba SSM states) that must be co-present with the
-        KV pages.  The final ``final_pages`` is the minimum across all pools,
-        so a missing auxiliary page shrinks the usable prefix.
-
-        - ``"all_pages"`` (default):  every page in [0, kv_hit) must exist
-          for this pool.  Used for pools that are required for every token
-          in the prefix (e.g. DeepSeek DSA pool).
-
-        - ``"trailing_pages"``:  only the *last* ``len(transfer.keys)`` pages
-          of the KV prefix need to exist.  Used for pools whose data covers
-          only the tail of a prefix (e.g. Mamba/SWA Pool).
-
-        Returns
-        -------
-        PoolTransferResult
-            ``kv_hit_pages`` = length of the usable KV prefix.
-            ``extra_pool_hit_pages`` maps each pool name to the number of pages
-            that were found.
+        Each pool applies its PoolHitPolicy to the contiguous KV prefix.
+        kv_hit_pages is the longest joint boundary (zero on a miss).
+        extra_pool_hit_pages carries each reported pool's independent boundary.
         """
         raise NotImplementedError()
 
@@ -1383,36 +1409,11 @@ class HiCacheFile(HiCacheStorage):
             len(keys),
         )
 
-        hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        restorable = list(range(1, kv_pages + 1))
-
-        for transfer in pool_transfers or []:
-            if not restorable:
-                break
-            name = transfer.name
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
-                )
-                pool_restorable = set(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                pool_restorable = set()
-                for prefix_len in range(1, kv_pages + 1):
-                    if all(
-                        has_component(i, name)
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.add(prefix_len)
-                boundary = max(pool_restorable, default=0)
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[name] = boundary
-            restorable = [p for p in restorable if p in pool_restorable]
-
-        final_pages = restorable[-1] if restorable else 0
-        return PoolTransferResult(final_pages, hit_count, restorable)
+        pool_pages = (
+            (transfer, [has_component(i, transfer.name) for i in range(kv_pages)])
+            for transfer in pool_transfers or ()
+        )
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _log_key(self, pool_name: str, key: str) -> str:
         return key if pool_name == PoolName.KV else f"{key}.{pool_name}"

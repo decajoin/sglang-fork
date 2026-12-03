@@ -12,6 +12,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import io
+import tempfile
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -19,13 +20,16 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    PoolTransferResult,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
@@ -395,6 +399,47 @@ class TestSeaweedFSStore(CustomTestCase):
         result = store.batch_exists_v2(keys, [window])
         self.assertEqual(result.kv_hit_pages, NUM_PAGES - 1)
         self.assertEqual(result.extra_pool_hit_pages[PoolName.MAMBA], NUM_PAGES - 1)
+
+    def test_v2_sparse_prefixes_match_file_across_mamba_ranks(self):
+        keys = [f"page{i}" for i in range(1, 6)]
+        payload = torch.ones(1, dtype=torch.uint8)
+        mamba = PoolTransfer(PoolName.MAMBA, hit_policy=PoolHitPolicy.TRAILING_PAGES)
+        swa = PoolTransfer(
+            PoolName.SWA, keys=keys[:2], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(directory),
+        ):
+            for rank, checkpoints, expected in ((0, [1, 5], [1]), (1, [4], [4])):
+                with self.subTest(rank=rank):
+                    config = dict(tp_rank=rank, tp_size=2, is_mla=True)
+                    file = HiCacheFile(self._config(**config))
+                    self.addCleanup(file.close)
+                    store = self._store(**config)
+                    self.addCleanup(store._executor.shutdown)
+                    if rank == 0:
+                        for key in keys:
+                            self.assertTrue(file.set(key, payload))
+                            self.assertTrue(store.set(key, payload))
+                        for page in (1, 3, 4):
+                            key = keys[page - 1] + ".swa"
+                            self.assertTrue(file.set(key, payload))
+                            self.assertTrue(store.set(key, payload))
+                    for page in checkpoints:
+                        key = keys[page - 1] + ".mamba"
+                        self.assertTrue(file.set(key, payload))
+                        self.assertTrue(store.set(f"{key}.tp{rank}of2", payload))
+                    oracle = file.batch_exists_v2(keys, [mamba, swa])
+                    self.assertEqual(
+                        oracle,
+                        PoolTransferResult(
+                            expected[-1],
+                            {"kv": 5, "mamba": checkpoints[-1], "swa": 4},
+                            expected,
+                        ),
+                    )
+                    self.assertEqual(store.batch_exists_v2(keys, [mamba, swa]), oracle)
 
     def test_v2_exists_without_kv_prefix_is_empty(self):
         store, _, _, keys, _ = self._v2_store()

@@ -23,10 +23,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    fold_pool_hit_pages,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,37 +178,15 @@ class SimHiCacheStorage(HiCacheStorage):
         kv_pages = next(
             (i for i in range(len(keys)) if keys[i] not in snapshot), len(keys)
         )
-        hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
-
-        for transfer in pool_transfers or []:
-            if final_pages == 0:
-                break
-            name = transfer.name
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (
-                        i
-                        for i in range(kv_pages)
-                        if self._scoped(name, keys[i]) not in snapshot
-                    ),
-                    kv_pages,
-                )
-            else:  # trailing_pages
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                boundary = 0
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        self._scoped(name, keys[i]) in snapshot
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-            if boundary:
-                hit_count[name] = boundary
-            final_pages = min(final_pages, boundary)
-
-        return PoolTransferResult(final_pages, hit_count)
+        kv_keys = keys[:kv_pages]
+        pool_pages = (
+            (
+                transfer,
+                [self._scoped(transfer.name, key) in snapshot for key in kv_keys],
+            )
+            for transfer in pool_transfers or ()
+        )
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _batch_v2(
         self, transfers: List[PoolTransfer], gbps: float, record: bool

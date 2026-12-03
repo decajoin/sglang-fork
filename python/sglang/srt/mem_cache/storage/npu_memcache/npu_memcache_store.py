@@ -25,10 +25,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    fold_pool_hit_pages,
 )
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.observability.metrics_collector import StorageMetrics
@@ -476,11 +476,9 @@ class NpuMemcacheStore(HiCacheStorage):
         qkeys = self._tag_keys(keys)
         kv_pages = self.batch_exists(keys, extra_info)
 
-        hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
-
-        for transfer in pool_transfers or []:
-            if final_pages == 0:
+        pool_pages = []
+        for transfer in pool_transfers or ():
+            if not kv_pages:
                 break
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
                 qkeys, transfer
@@ -490,26 +488,9 @@ class NpuMemcacheStore(HiCacheStorage):
                 all(r == 1 for r in ex[i * key_multiplier : (i + 1) * key_multiplier])
                 for i in range(kv_pages)
             ]
-            boundary = 0
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        boundary = prefix_len
-                        break
-            if boundary:
-                hit_count[transfer.name] = boundary
-            final_pages = min(final_pages, boundary)
+            pool_pages.append((transfer, page_exists))
 
-        return PoolTransferResult(final_pages, hit_count)
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool):
         # Unified v2 I/O path: each PoolTransfer can expand to one or more

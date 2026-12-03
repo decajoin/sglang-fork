@@ -28,10 +28,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
-    PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    fold_pool_hit_pages,
 )
 
 logger = logging.getLogger(__name__)
@@ -320,34 +320,16 @@ class SeaweedFSStore(HiCacheStorage):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
         kv_pages = self.batch_exists(keys, extra_info)
-        hit_count: Dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
-        for transfer in pool_transfers or []:
-            if final_pages == 0:
-                break
+        pool_pages = []
+        for transfer in pool_transfers or ():
             futures = [
                 self._executor.submit(
-                    self.exists, self._component_key(keys[i], transfer.name)
+                    self.exists, self._component_key(key, transfer.name)
                 )
-                for i in range(kv_pages)
+                for key in keys[:kv_pages]
             ]
-            present = [f.result() for f in futures]
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next((i for i, ok in enumerate(present) if not ok), kv_pages)
-            else:  # TRAILING_PAGES: only the window ending at the prefix must exist
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                boundary = next(
-                    (
-                        n
-                        for n in range(kv_pages, 0, -1)
-                        if all(present[max(0, n - trailing) : n])
-                    ),
-                    0,
-                )
-            if boundary:
-                hit_count[transfer.name] = boundary
-            final_pages = min(final_pages, boundary)
-        return PoolTransferResult(final_pages, hit_count)
+            pool_pages.append((transfer, [future.result() for future in futures]))
+        return fold_pool_hit_pages(kv_pages, pool_pages)
 
     def _read_page_v2(self, pool_name, key: str, host_pool, offset: int) -> bool:
         page = host_pool.get_dummy_flat_data_page()
