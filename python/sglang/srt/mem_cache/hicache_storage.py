@@ -1191,23 +1191,26 @@ class HiCacheFile(HiCacheStorage):
 
     def _get_file(self, suffixed: str, target_location: torch.Tensor):
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
-        try:
-            expected = target_location.numel() * target_location.element_size()
-            with open(tensor_path, "rb", buffering=0) as f:
-                if os.fstat(f.fileno()).st_size != expected:
-                    raise IOError(f"Incorrect object size for {suffixed}")
-                buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
-                if f.readinto(buf) != expected:
-                    raise IOError(f"Short read for {suffixed}")
-            self._evictor.touch(suffixed, tensor_path)
-            if self.metadata_cache is not None:
-                self.metadata_cache.add(suffixed)
-            return target_location
-        except OSError:
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")
-            return None
+        with self._evictor.lock_key(suffixed):
+            try:
+                expected = target_location.numel() * target_location.element_size()
+                with open(tensor_path, "rb", buffering=0) as f:
+                    if os.fstat(f.fileno()).st_size != expected:
+                        raise IOError(f"Incorrect object size for {suffixed}")
+                    buf = memoryview(
+                        target_location.view(torch.uint8).contiguous().numpy()
+                    )
+                    if f.readinto(buf) != expected:
+                        raise IOError(f"Short read for {suffixed}")
+                self._evictor.touch(suffixed, tensor_path, size=expected)
+                if self.metadata_cache is not None:
+                    self.metadata_cache.add(suffixed)
+                return target_location
+            except OSError:
+                if self.metadata_cache is not None:
+                    self.metadata_cache.remove(suffixed)
+                logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")
+                return None
 
     def batch_get(
         self,
@@ -1241,41 +1244,52 @@ class HiCacheFile(HiCacheStorage):
     def _set_file(self, suffixed: str, value: torch.Tensor) -> bool:
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
 
-        # Fast path: same key already on disk. Refresh recency and skip rewrite.
-        if self._file_exists(suffixed):
-            logger.debug(f"Key {suffixed} already exists. Skipped.")
-            self._evictor.touch(suffixed, tensor_path)
-            return True
-
-        tmp_path = None
-        reserved = False
-        try:
-            value_bytes = value.numel() * value.element_size()
-            # Ask the evictor to admit + reserve disk space (evicting if needed).
-            if not self._evictor.reserve(suffixed, value_bytes, key=suffixed):
+        with self._evictor.lock_key(suffixed):
+            try:
+                actual_bytes = os.stat(tensor_path).st_size
+            except FileNotFoundError:
+                actual_bytes = None
+            except OSError as exc:
+                logger.warning(
+                    "Failed to stat HiCacheFile page %s: %s", tensor_path, exc
+                )
                 return False
-            reserved = True
 
-            tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
-            value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
-            os.replace(tmp_path, tensor_path)
-            self._evictor.commit(suffixed)
+            tmp_path = None
+            reserved = False
+            try:
+                value_bytes = value.numel() * value.element_size()
+                if actual_bytes == value_bytes:
+                    self._evictor.touch(suffixed, tensor_path, size=value_bytes)
+                    if self.metadata_cache is not None:
+                        self.metadata_cache.add(suffixed)
+                    return True
+
+                if self.metadata_cache is not None:
+                    self.metadata_cache.remove(suffixed)
+                if not self._evictor.reserve(
+                    suffixed, value_bytes, key=suffixed, existing_bytes=actual_bytes
+                ):
+                    return False
+                reserved = True
+                tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
+                value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
+                os.replace(tmp_path, tensor_path)
+            except Exception as e:
+                logger.error(f"Failed to save tensor {suffixed}: {e}")
+                if reserved:
+                    self._evictor.abort(suffixed, existing_bytes=actual_bytes)
+                if tmp_path is not None:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                return False
+
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
+            self._evictor.commit(suffixed)
             return True
-        except Exception as e:
-            logger.error(f"Failed to save tensor {suffixed}: {e}")
-            # Roll back the reservation and clean up any half-written file.
-            if reserved:
-                self._evictor.abort(suffixed)
-            if tmp_path is not None:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            if self.metadata_cache is not None:
-                self.metadata_cache.remove(suffixed)
-            return False
 
     def batch_set(
         self,
@@ -1293,34 +1307,35 @@ class HiCacheFile(HiCacheStorage):
         return all(self._file_exists(stem) for stem in self._get_component_keys(key))
 
     def _file_exists(self, key: str) -> bool:
-        # Unified chunks may be shared with a differently sharded deployment,
-        # whose evictor cannot invalidate this instance's metadata cache.
-        if (
-            self._unified_suffixes is None
-            and self.metadata_cache is not None
-            and self.metadata_cache.contains(key)
-        ):
-            return True
-        tensor_path = os.path.join(self.file_path, f"{key}.bin")
-        if self._unified_suffixes is not None:
-            try:
-                size = os.stat(tensor_path).st_size
-                found = all(
-                    size == expected
-                    for suffix, expected in self._unified_chunk_sizes.items()
-                    if key.endswith(suffix)
-                )
-            except OSError:
-                found = False
-        else:
-            found = os.path.exists(tensor_path)
-        if found:
+        with self._evictor.lock_key(key):
+            # Unified chunks may be shared with a differently sharded deployment,
+            # whose evictor cannot invalidate this instance's metadata cache.
+            if (
+                self._unified_suffixes is None
+                and self.metadata_cache is not None
+                and self.metadata_cache.contains(key)
+            ):
+                return True
+            tensor_path = os.path.join(self.file_path, f"{key}.bin")
+            if self._unified_suffixes is not None:
+                try:
+                    size = os.stat(tensor_path).st_size
+                    found = all(
+                        size == expected
+                        for suffix, expected in self._unified_chunk_sizes.items()
+                        if key.endswith(suffix)
+                    )
+                except OSError:
+                    found = False
+            else:
+                found = os.path.exists(tensor_path)
+            if found:
+                if self.metadata_cache is not None:
+                    self.metadata_cache.add(key)
+                return True
             if self.metadata_cache is not None:
-                self.metadata_cache.add(key)
-            return True
-        if self.metadata_cache is not None:
-            self.metadata_cache.remove(key)
-        return False
+                self.metadata_cache.remove(key)
+            return False
 
     def _collect_existing_component_keys(
         self,
@@ -1337,31 +1352,18 @@ class HiCacheFile(HiCacheStorage):
                     for stem in self._get_component_keys(key, transfer.name)
                 )
 
-        if self._unified_suffixes is not None:
+        if self._unified_suffixes is not None or self.metadata_cache is not None:
             return {
                 filename
                 for filename in target_files
                 if self._file_exists(filename[:-4])
             }
 
-        if self.metadata_cache is None:
-            return {
-                filename
-                for filename in target_files
-                if os.path.isfile(os.path.join(self.file_path, filename))
-            }
-
-        existing_files = set()
-        for filename in target_files:
-            stem = filename[:-4]
-            if self.metadata_cache.contains(stem):
-                existing_files.add(filename)
-            else:
-                path = os.path.join(self.file_path, filename)
-                if os.path.exists(path):
-                    self.metadata_cache.add(stem)
-                    existing_files.add(filename)
-        return existing_files
+        return {
+            filename
+            for filename in target_files
+            if os.path.isfile(os.path.join(self.file_path, filename))
+        }
 
     def batch_exists_v2(
         self,

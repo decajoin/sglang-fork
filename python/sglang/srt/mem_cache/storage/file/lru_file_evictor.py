@@ -11,14 +11,12 @@ victims -- lives here so the backend stays a plain key/value store.
 
 A backend constructs one evictor and drives it through a small lifecycle::
 
-    touch(key, path)                 # read hit / already-on-disk: bump recency
-    reserve(key, n_bytes) -> bool    # admit a new write, evicting if needed
-        commit(key)                  #   write landed on disk
-        abort(key)                   #   write failed; release the reservation
-    clear()                          # backend wiped all files
-
-When eviction is not configured the evictor is inert: ``reserve`` always admits
-and the other calls are no-ops, so the backend behaves as unbounded storage.
+    with lock_key(key):                    # serialize I/O and pin against eviction
+        touch(key, path, size=size)        # read hit / healthy duplicate
+        reserve(key, size, existing_bytes=old_size)
+            commit(key)                    # replacement landed
+            abort(key, existing_bytes=old_size)  # restore the surviving file's size
+    clear()                                # backend wiped all files
 """
 
 from __future__ import annotations
@@ -28,6 +26,8 @@ import logging
 import os
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
+from types import EllipsisType
 from typing import Any, Callable, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
@@ -83,6 +83,8 @@ class LRUFileEvictor:
         # suffixed_key -> file size in bytes; oldest at front.
         self._lru: OrderedDict[str, int] = OrderedDict()
         self._pending_writes: Set[str] = set()
+        self._in_use: Set[str] = set()
+        self._key_locks = tuple(threading.Lock() for _ in range(256))
         self._total_bytes: int = 0
         self._lock = threading.Lock()
 
@@ -151,16 +153,32 @@ class LRUFileEvictor:
     def _owns(self, suffixed_key: str) -> bool:
         return suffixed_key.endswith(self._owned_suffixes)
 
-    def reserve(self, suffixed_key: str, value_bytes: int, key: str = "") -> bool:
-        """Admit a new write of ``value_bytes``, evicting LRU victims as needed.
+    @contextmanager
+    def lock_key(self, suffixed_key: str):
+        """Serialize access to a page and keep it off the eviction victim list."""
+        with self._key_locks[hash(suffixed_key) % len(self._key_locks)]:
+            if not self._eviction_enabled:
+                yield
+                return
+            with self._lock:
+                self._in_use.add(suffixed_key)
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._in_use.remove(suffixed_key)
 
-        On success the key is pre-reserved at MRU and flagged in-flight so a
-        concurrent ``reserve`` won't evict it before the file is committed; the
-        caller must then call ``commit`` (write landed) or ``abort`` (write
-        failed). Returns ``False`` -- reserving nothing -- when the write is
-        refused: this rank is not the storage owner, the value is larger than
-        the cap, there is no evictable space, or the free-space watermark cannot
-        be met. When eviction is not configured the write is always admitted.
+    def reserve(
+        self,
+        suffixed_key: str,
+        value_bytes: int,
+        key: str = "",
+        *,
+        existing_bytes: int | None | EllipsisType = ...,
+    ) -> bool:
+        """Reserve the replacement size until commit or abort, evicting if needed.
+
+        Omit existing_bytes to use the tracked size. Pass None for a missing file.
         """
         if not self._eviction_enabled:
             return True  # unbounded storage: nothing to enforce
@@ -170,82 +188,93 @@ class LRUFileEvictor:
                 f"not caching it because file eviction is enabled."
             )
             return False
-        if self.max_size_bytes > 0 and value_bytes > self.max_size_bytes:
-            logger.warning(
-                f"HiCacheFile: value {value_bytes} B exceeds cap "
-                f"{self.max_size_bytes} B; not caching {key}"
-            )
-            return False
-
         with self._lock:
-            # Cap-based eviction: evict, then bail if still over cap.
-            if (
-                self.max_size_bytes > 0
-                and (self._total_bytes + value_bytes) > self.max_size_bytes
-            ):
-                self._evict_locked(value_bytes)
-                if (self._total_bytes + value_bytes) > self.max_size_bytes:
-                    logger.warning(
-                        f"HiCacheFile: no evictable space for {value_bytes} B "
-                        f"under cap {self.max_size_bytes} B; not caching {key}"
-                    )
-                    return False
-            # Free-space watermark.
-            if self.min_free_bytes > 0 and not self._enforce_free_space_locked(
-                value_bytes
-            ):
+            if suffixed_key in self._pending_writes:
+                return False
+            if existing_bytes is not ...:
+                self._record_size_locked(suffixed_key, existing_bytes)
+            growth = value_bytes - self._lru.get(suffixed_key, 0)
+            if self.max_size_bytes > 0 and value_bytes > self.max_size_bytes:
                 logger.warning(
-                    f"HiCacheFile: filesystem hosting {self.file_path!r} "
-                    f"would fall below min_free={self.min_free_bytes} B "
-                    f"after writing {value_bytes} B; refusing {key} "
-                    f"to avoid OOM/ENOSPC."
+                    f"HiCacheFile: value {value_bytes} B exceeds cap "
+                    f"{self.max_size_bytes} B; not caching {key}"
                 )
                 return False
-            # Pre-reserve at MRU so a concurrent evict won't grab this slot.
-            prev = self._lru.pop(suffixed_key, None)
-            if prev is not None:
-                self._total_bytes -= prev
-            self._lru[suffixed_key] = value_bytes
+
+            # Direct callers may reserve without holding lock_key.
             self._pending_writes.add(suffixed_key)
-            self._total_bytes += value_bytes
+            reserved = False
+            try:
+                # Cap-based eviction: evict, then bail if still over cap.
+                if (
+                    self.max_size_bytes > 0
+                    and (self._total_bytes + growth) > self.max_size_bytes
+                ):
+                    self._evict_locked(growth)
+                    if (self._total_bytes + growth) > self.max_size_bytes:
+                        logger.warning(
+                            f"HiCacheFile: no evictable space for {value_bytes} B "
+                            f"under cap {self.max_size_bytes} B; not caching {key}"
+                        )
+                        return False
+                # The temporary file needs the full size until atomic replacement.
+                if self.min_free_bytes > 0 and not self._enforce_free_space_locked(
+                    value_bytes
+                ):
+                    logger.warning(
+                        f"HiCacheFile: filesystem hosting {self.file_path!r} "
+                        f"would fall below min_free={self.min_free_bytes} B "
+                        f"after writing {value_bytes} B; refusing {key} "
+                        f"to avoid OOM/ENOSPC."
+                    )
+                    return False
+                self._record_size_locked(suffixed_key, value_bytes)
+                reserved = True
+            finally:
+                if not reserved:
+                    self._pending_writes.discard(suffixed_key)
         return True
 
+    def _record_size_locked(self, suffixed_key: str, size: Optional[int]) -> None:
+        self._total_bytes -= self._lru.pop(suffixed_key, 0)
+        if size is not None:
+            self._lru[suffixed_key] = size
+            self._total_bytes += size
+
     def commit(self, suffixed_key: str) -> None:
-        """Mark a reserved write as durably on disk (clears its in-flight flag)."""
-        if not self._eviction_enabled:
-            return
-        with self._lock:
-            self._pending_writes.discard(suffixed_key)
+        if self._eviction_enabled:
+            with self._lock:
+                self._pending_writes.discard(suffixed_key)
 
-    def abort(self, suffixed_key: str) -> None:
-        """Release a reservation whose write failed: drop it and refund the bytes."""
-        if not self._eviction_enabled:
-            return
-        with self._lock:
-            cur = self._lru.pop(suffixed_key, None)
-            self._pending_writes.discard(suffixed_key)
-            if cur is not None:
-                self._total_bytes -= cur
+    def abort(self, suffixed_key: str, *, existing_bytes: Optional[int] = None) -> None:
+        """Refund the reservation, retaining the size of any surviving file."""
+        if self._eviction_enabled:
+            with self._lock:
+                self._record_size_locked(suffixed_key, existing_bytes)
+                self._pending_writes.discard(suffixed_key)
 
-    def touch(self, suffixed_key: str, tensor_path: str) -> None:
-        """Mark key as MRU, adopting an untracked on-disk file if needed."""
+    def touch(
+        self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
+    ) -> None:
+        """Refresh recency and reconcile the file size when it is known."""
         if not self._eviction_enabled or not self._owns(suffixed_key):
             return
         with self._lock:
-            if suffixed_key in self._lru:
-                self._lru.move_to_end(suffixed_key, last=True)
+            if size is not None:
+                self._record_size_locked(suffixed_key, size)
                 return
-        # Untracked file: stat without holding the lock.
+            if suffixed_key in self._lru:
+                self._lru.move_to_end(suffixed_key)
+                return
         try:
             size = os.path.getsize(tensor_path)
         except OSError:
             return
         with self._lock:
             if suffixed_key in self._lru:
-                self._lru.move_to_end(suffixed_key, last=True)
+                self._lru.move_to_end(suffixed_key)
             else:
-                self._lru[suffixed_key] = size
-                self._total_bytes += size
+                self._record_size_locked(suffixed_key, size)
 
     def clear(self) -> None:
         """Reset all bookkeeping after the backend has removed the files."""
@@ -317,7 +346,7 @@ class LRUFileEvictor:
 
         - ``("evicted", n)``: oldest entry dropped from the index; ``n`` disk
           bytes reclaimed (0 if the file was already gone).
-        - ``("skipped", 0)``: oldest entry is an in-flight write; re-pinned at MRU
+        - ``("skipped", 0)``: oldest entry is in use; re-pinned at MRU
           so the writer is not evicted out from under itself.
         - ``("stop", 0)``: nothing evictable (empty index) or the unlink failed
           (entry re-pinned at LRU); the caller should stop its eviction loop.
@@ -325,8 +354,8 @@ class LRUFileEvictor:
         if not self._lru:
             return "stop", 0
         evict_stem, evict_size = self._lru.popitem(last=False)  # oldest
-        if evict_stem in self._pending_writes:
-            # Keep in-flight reservations; their file isn't committed yet.
+        if evict_stem in self._in_use or evict_stem in self._pending_writes:
+            # An active reader or writer may still publish metadata for this file.
             self._lru[evict_stem] = evict_size
             return "skipped", 0
         tensor_path = os.path.join(self.file_path, f"{evict_stem}.bin")

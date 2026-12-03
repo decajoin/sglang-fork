@@ -19,8 +19,10 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -193,6 +195,41 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertEqual(b._evictor._total_bytes, 0)
         self.assertEqual(len(b._evictor._lru), 0)
 
+    def test_direct_reserve_preserves_page_under_free_space_pressure(self):
+        """A replacement's old page must survive admission even without lock_key."""
+        b = self.make_backend(max_size=100, min_free=1)
+        self.assertTrue(b.set("a", _t(50, 1)))
+        stem = b._get_suffixed_key("a")
+        path = Path(b.file_path) / f"{stem}.bin"
+        with mock.patch.object(b._evictor, "_fs_stats", return_value=(100, 0)):
+            self.assertFalse(b._evictor.reserve(stem, 60, existing_bytes=50))
+        self.assertEqual(path.read_bytes(), bytes([1]) * 50)
+        self.assertEqual(b._evictor._total_bytes, 50)
+        self.assertNotIn(stem, b._evictor._pending_writes)
+
+    def test_direct_oversized_reserve_preserves_tracked_size(self):
+        b = self.make_backend(max_size=100)
+        self.assertTrue(b.set("a", _t(50)))
+        stem = b._get_suffixed_key("a")
+        self.assertFalse(b._evictor.reserve(stem, 101))
+        self.assertEqual(b._evictor._lru[stem], 50)
+        self.assertEqual(b._evictor._total_bytes, 50)
+
+    def test_touch_adopts_only_if_still_untracked_after_stat(self):
+        b = self.make_backend(max_size=100)
+        stem = b._get_suffixed_key("a")
+        path = os.path.join(b.file_path, f"{stem}.bin")
+
+        def stat_during_write(path):
+            self.assertFalse(b._evictor._lock.locked())
+            b._evictor.touch(stem, path, size=60)
+            return 50
+
+        with mock.patch("os.path.getsize", side_effect=stat_during_write):
+            b._evictor.touch(stem, path)
+        self.assertEqual(b._evictor._lru[stem], 60)
+        self.assertEqual(b._evictor._total_bytes, 60)
+
     def test_eviction_ratio_drops_to_watermark(self):
         # ratio=0.5 -> evict down to ~50% of the cap before adding.
         b = self.make_backend(max_size="400", eviction_ratio=0.5)
@@ -204,13 +241,26 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertLessEqual(b._evictor._total_bytes, 200)
 
     def test_repeated_set_same_key_is_noop(self):
-        b = self.make_backend(max_size="300")
-        self.assertTrue(b.set("a", _t(100)))
-        self.assertEqual(b._evictor._total_bytes, 100)
-        # Same key, different value -- fast path skips rewrite.
-        self.assertTrue(b.set("a", _t(100)))
-        self.assertEqual(b._evictor._total_bytes, 100)
-        self.assertEqual(len(b._evictor._lru), 1)
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                b = self.make_backend(max_size=200, enable_metadata_cache=cached)
+                self.assertTrue(b.set("a", _t(50)))
+                self.assertTrue(b.set("b", _t(100)))
+                stem = b._get_suffixed_key("a")
+                path = Path(b.file_path) / f"{stem}.bin"
+                # Another writer supplied a healthy page of the requested size.
+                path.write_bytes(bytes([1]) * 100)
+                os.utime(path, (1, 1))
+                if cached:
+                    b.metadata_cache.clear()
+
+                self.assertTrue(b.set("a", _t(100, 2)))
+                self.assertEqual(path.stat().st_mtime_ns, 10**9)
+                self.assertEqual(path.read_bytes(), bytes([1]) * 100)
+                self.assertEqual(next(reversed(b._evictor._lru)), stem)
+                self.assertEqual(b._evictor._total_bytes, 200)
+                if cached:
+                    self.assertTrue(b.metadata_cache.contains(stem))
 
     def test_clear_resets_state(self):
         b = self.make_backend(max_size="300")
@@ -221,6 +271,125 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertEqual(b._evictor._total_bytes, 0)
         self.assertEqual(len(b._evictor._lru), 0)
         self.assertFalse(b.exists("a"))
+
+
+class TestPageRepair(HiCacheFileLRUTestBase):
+    def test_repair_at_capacity_preserves_neighbor(self):
+        page = torch.arange(8, dtype=torch.int32)
+        for cached in (False, True):
+            for bad_size in (0, 1, page.nbytes + 1):
+                with self.subTest(cached=cached, bad_size=bad_size):
+                    b = self.make_backend(
+                        max_size=2 * page.nbytes, enable_metadata_cache=cached
+                    )
+                    neighbor = _t(page.nbytes, 42)
+                    self.assertTrue(b.set("neighbor", neighbor))
+                    self.assertTrue(b.set("page", torch.zeros_like(page)))
+                    stem = b._get_suffixed_key("page")
+                    path = Path(b.file_path) / f"{stem}.bin"
+                    path.write_bytes(bytes(bad_size))
+
+                    target = torch.empty_like(page)
+                    self.assertIsNone(b.get("page", target))
+                    if cached:
+                        self.assertFalse(b.metadata_cache.contains(stem))
+                    self.assertTrue(b.set("page", page))
+                    if cached:
+                        self.assertTrue(b.metadata_cache.contains(stem))
+                    self.assertIs(b.get("page", target), target)
+                    self.assertTrue(torch.equal(target, page))
+                    self.assertTrue(
+                        torch.equal(b.get("neighbor", _t(page.nbytes)), neighbor)
+                    )
+                    self.assertEqual(b._evictor._lru[stem], page.nbytes)
+                    self.assertEqual(b._evictor._total_bytes, 2 * page.nbytes)
+
+    def test_missing_page_with_cached_metadata_is_rewritten(self):
+        b = self.make_backend(max_size=50, enable_metadata_cache=True, metadata_ttl=-1)
+        self.assertTrue(b.set("page", _t(50)))
+        stem = b._get_suffixed_key("page")
+        path = Path(b.file_path) / f"{stem}.bin"
+        path.unlink()
+        self.assertTrue(b.metadata_cache.contains(stem))
+        self.assertTrue(b.set("page", _t(50, 7)))
+        self.assertEqual(path.read_bytes(), bytes([7]) * 50)
+        self.assertEqual(b._evictor._total_bytes, 50)
+
+    def test_stat_error_preserves_page_and_bookkeeping(self):
+        b = self.make_backend(max_size=100, enable_metadata_cache=True)
+        self.assertTrue(b.set("page", _t(40, 7)))
+        stem = b._get_suffixed_key("page")
+        path = Path(b.file_path) / f"{stem}.bin"
+        for error in (PermissionError("denied"), OSError("I/O error")):
+            with self.subTest(error=error):
+                with (
+                    self.assertLogs(
+                        "sglang.srt.mem_cache.hicache_storage", level="WARNING"
+                    ) as logs,
+                    mock.patch("os.stat", side_effect=error),
+                ):
+                    self.assertFalse(b.set("page", _t(80)))
+                self.assertIn(str(path), logs.output[0])
+                self.assertEqual(path.read_bytes(), bytes([7]) * 40)
+                self.assertTrue(b.metadata_cache.contains(stem))
+                self.assertEqual(b._evictor._total_bytes, 40)
+
+    def test_failed_replacement_accounts_for_surviving_file(self):
+        b = self.make_backend(max_size=100, enable_metadata_cache=True)
+        self.assertTrue(b.set("page", _t(100)))
+        stem = b._get_suffixed_key("page")
+        path = Path(b.file_path) / f"{stem}.bin"
+        path.write_bytes(b"x")
+        with mock.patch("os.replace", side_effect=OSError("write failed")):
+            self.assertFalse(b.set("page", _t(100)))
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), b"x")
+        self.assertFalse(b.metadata_cache.contains(stem))
+        self.assertEqual(b._evictor._total_bytes, 1)
+        self.assertNotIn(stem, b._evictor._pending_writes)
+        self.assertTrue(b.set("page", _t(100)))
+        self.assertEqual(b._evictor._total_bytes, 100)
+
+    def test_concurrent_duplicate_and_reader_during_repair(self):
+        b = self.make_backend(max_size=100, enable_metadata_cache=True)
+        stem = b._get_suffixed_key("page")
+        path = Path(b.file_path) / f"{stem}.bin"
+        path.write_bytes(b"x")
+        replacing = threading.Event()
+        release = threading.Event()
+        contenders = threading.Barrier(3, timeout=5)
+        replace_file = os.replace
+
+        def hold_replace(src, dst):
+            replacing.set()
+            self.assertTrue(release.wait(timeout=5))
+            replace_file(src, dst)
+
+        def compete(fn, value):
+            contenders.wait()
+            return fn("page", value)
+
+        with (
+            ThreadPoolExecutor(max_workers=3) as pool,
+            mock.patch("os.replace", side_effect=hold_replace) as publish,
+        ):
+            writer = pool.submit(b.set, "page", _t(100, 1))
+            try:
+                self.assertTrue(replacing.wait(timeout=5))
+                second = pool.submit(compete, b.set, _t(100, 2))
+                reader = pool.submit(compete, b.get, _t(100))
+                contenders.wait()
+                self.assertEqual(path.read_bytes(), b"x")
+                completed, _ = wait([second, reader], timeout=0.1)
+                self.assertFalse(completed)
+            finally:
+                release.set()
+            self.assertTrue(writer.result(timeout=5))
+            self.assertTrue(second.result(timeout=5))
+            self.assertTrue(torch.equal(reader.result(timeout=5), _t(100, 1)))
+            self.assertEqual(publish.call_count, 1)
+        self.assertTrue(b.metadata_cache.contains(stem))
+        self.assertEqual(b._evictor._total_bytes, 100)
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):

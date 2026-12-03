@@ -203,7 +203,12 @@ class TestUnifiedFileChunks(unittest.TestCase):
                 self.assertTrue(torch.all(target == -1))
                 self.assertFalse(reader.metadata_cache.contains(stems[-1]))
                 # A later backup repairs the missing or malformed object.
+                healthy = self._path(reader, keys[1], config.unified_suffixes[0])
+                before = healthy.stat()
                 self.assertTrue(writer.set(keys[1], page))
+                self.assertEqual(healthy.stat().st_ino, before.st_ino)
+                self.assertIs(reader.get(keys[1], target), target)
+                self.assertTrue(torch.equal(target, page))
                 self.assertEqual(reader.batch_exists_v2(keys).kv_hit_pages, 3)
 
     def test_read_failure_does_not_publish_partial_page(self):
